@@ -1,0 +1,5 @@
+﻿opencv-python>=4.10,<5  # o OpenCV 5 removeu o CascadeClassifier
+numpy
+pyserial
+pillow
+platformio
