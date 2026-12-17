@@ -3,6 +3,11 @@
 __pycache__/
 *.pyc
 
+# Modelos baixados (python baixar_modelos.py) e o rosto cadastrado: nunca vão para o Git
+models/
+rosto_dono.npz
+*.npz
+
 # PlatformIO
 .pio/
 firmware/.pio/

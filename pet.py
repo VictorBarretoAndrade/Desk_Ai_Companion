@@ -9,8 +9,14 @@ Dois estilos (troca com a tecla v):
   robo   robozinho inteiro: cabeça branca, visor preto e corpinho
   visor  só o rostinho num visor preto oval ou redondo, para ir atrás de uma tela
 
+Reconhecimento facial (precisa dos modelos: python baixar_modelos.py):
+  aperte c e mexa um pouco a cabeça na frente da câmera. Ele decora seu rosto
+  e passa a te cumprimentar, a seguir só você e a desconfiar de quem não conhece.
+  O rosto fica só neste PC, em rosto_dono.npz (números, não foto). Sem esse
+  arquivo, qualquer pessoa conta como você.
+
 Teclas:  q / Esc  sai           v  troca robô / visor     d  mostra câmera e status
-         p  simula carinho
+         p  simula carinho      c  cadastra seu rosto (de novo cancela)
          b  aviso de água agora (de novo cancela)    a  "bebi água"
          l  aviso de levantar agora (de novo cancela)
          t  liga/desliga o lembrete de água a cada --agua-min minutos
@@ -22,6 +28,7 @@ import math
 import random
 import threading
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -52,6 +59,21 @@ SLEEP_AFTER_S = 25.0   # sozinho por isso tudo = dorme
 WAKE_S = 0.9           # duração do "opa, você voltou!"
 SENSOR_STALE_S = 0.5   # leitura do sensor mais velha que isso é ignorada
 SERIAL_VIDS = {0x10C4, 0x1A86}  # CP210x (NodeMCU Amica) e CH340 (LoLin V3)
+
+# Reconhecimento facial: YuNet acha os rostos, SFace transforma cada um em 128
+# números; dois rostos da mesma pessoa dão vetores parecidos (cosseno alto).
+HERE = Path(__file__).resolve().parent
+YUNET_MODEL = HERE / "models" / "face_detection_yunet_2023mar.onnx"
+SFACE_MODEL = HERE / "models" / "face_recognition_sface_2021dec.onnx"
+OWNER_FILE = HERE / "rosto_dono.npz"   # seu rosto decorado; fica fora do Git
+MATCH_TH = 0.363       # cosseno a partir do qual o SFace diz "mesma pessoa" (valor do OpenCV)
+REC_EVERY_S = 0.25     # de quanto em quanto tempo confere quem é cada rosto
+STRANGER_AFTER = 3     # leituras abaixo do limite antes de chamar de estranho
+TRACK_LOST_S = 0.5     # rosto sumido por isso tudo perde a identidade
+ENROLL_N = 20          # amostras do cadastro
+ENROLL_EVERY_S = 0.2   # intervalo entre amostras (dá tempo de mexer a cabeça)
+GREET_AFTER_S = 10.0   # fora por mais que isso: ao voltar, ele te cumprimenta
+GREET_S = 2.5          # duração do "Oi!"
 
 # Rosto: tamanho da área desenhada, distância dos olhos ao centro e quanto eles
 # andam ao olhar para os lados / cima-baixo. No visor redondo os olhos ficam
@@ -162,7 +184,10 @@ def make_background():
 
 
 # --- Balão de fala (estilo robô) ---------------------------------------------
-BUBBLE_TEXT = {"agua": "Bebe água!", "levantar": "Levanta um pouco!"}
+# texto e ícone de cada balão; o "Oi, <nome>!" é montado na hora
+BUBBLES = {"agua": ("Bebe água!", "agua"), "levantar": ("Levanta um pouco!", "levantar"),
+           "quem": ("Quem é você?", None), "cadastro": ("Olha pra mim!", None),
+           "varios": ("Só você na câmera!", None)}
 
 
 def load_font(size):
@@ -174,16 +199,17 @@ def load_font(size):
     return ImageFont.load_default()
 
 
-def make_bubble(kind):
-    """Balão branco com ícone e texto. Desenhado em 3x e reduzido para ter bordas lisas.
+def make_bubble(text, icon=None):
+    """Balão branco com ícone opcional ("agua", "levantar", "coracao") e texto.
+    Desenhado em 3x e reduzido para ter bordas lisas.
     Devolve (rgb BGR float32, alpha float32) ou None sem Pillow."""
     if Image is None:
         return None
     s = 3
-    text = BUBBLE_TEXT[kind]
     font = load_font(30 * s)
     tw = int(ImageDraw.Draw(Image.new("RGBA", (1, 1))).textlength(text, font=font))
-    bw, bh, tail = 84 * s + tw + 26 * s, 74 * s, 24 * s
+    tx = (84 if icon else 30) * s
+    bw, bh, tail = tx + tw + 26 * s, 74 * s, 24 * s
     img = Image.new("RGBA", (bw + 6 * s, bh + tail + 6 * s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     for off, fill in ((5 * s, (0, 0, 0, 38)), (0, (255, 255, 255, 255))):
@@ -191,19 +217,27 @@ def make_bubble(kind):
         d.polygon([(44 * s + off, bh - 8 * s + off), (82 * s + off, bh - 8 * s + off),
                    (26 * s + off, bh + tail + off)], fill=fill)
     ix, iy = 46 * s, bh // 2
-    if kind == "agua":
+    if icon is None:
+        pass
+    elif icon == "coracao":
+        pink = (255, 90, 130, 255)
+        r = 9 * s
+        d.ellipse((ix - 2 * r, iy - 14 * s, ix, iy - 14 * s + 2 * r), fill=pink)
+        d.ellipse((ix, iy - 14 * s, ix + 2 * r, iy - 14 * s + 2 * r), fill=pink)
+        d.polygon([(ix - 17 * s, iy - 1 * s), (ix + 17 * s, iy - 1 * s), (ix, iy + 19 * s)], fill=pink)
+    elif icon == "agua":
         blue = (30, 140, 255, 255)
         d.ellipse((ix - 15 * s, iy - 6 * s, ix + 15 * s, iy + 24 * s), fill=blue)
         d.polygon([(ix - 14 * s, iy + 4 * s), (ix + 14 * s, iy + 4 * s), (ix, iy - 24 * s)], fill=blue)
         d.ellipse((ix - 8 * s, iy + 2 * s, ix - 2 * s, iy + 12 * s), fill=(255, 255, 255, 200))
-    else:  # bonequinho se espreguiçando
+    elif icon == "levantar":  # bonequinho se espreguiçando
         red = (255, 110, 100, 255)
         lw = 5 * s
         d.ellipse((ix - 7 * s, iy - 26 * s, ix + 7 * s, iy - 12 * s), fill=red)
         d.line((ix, iy - 10 * s, ix, iy + 9 * s), fill=red, width=lw)
         d.line((ix - 15 * s, iy - 22 * s, ix, iy - 5 * s, ix + 15 * s, iy - 22 * s), fill=red, width=lw, joint="curve")
         d.line((ix - 11 * s, iy + 25 * s, ix, iy + 8 * s, ix + 11 * s, iy + 25 * s), fill=red, width=lw, joint="curve")
-    d.text((84 * s, iy), text, font=font, fill=(70, 58, 56, 255), anchor="lm")
+    d.text((tx, iy), text, font=font, fill=(70, 58, 56, 255), anchor="lm")
     img = img.resize((img.width // s, img.height // s), Image.LANCZOS)
     arr = np.asarray(img).astype(np.float32)
     return arr[:, :, [2, 1, 0]], arr[:, :, 3:] / 255.0
@@ -220,20 +254,179 @@ def paste(img, rgb, alpha, x, y):
     img[y1:y2, x1:x2] = (roi * (1 - a) + rgb[y1 - y:y2 - y, x1 - x:x2 - x] * a).astype(np.uint8)
 
 
-# --- Visão: acha seu rosto na webcam -----------------------------------------
+# --- Visão: acha e reconhece seu rosto na webcam -----------------------------
+class Track:
+    """Um rosto acompanhado de um quadro para o outro, com a identidade que já se sabe dele."""
+
+    def __init__(self, cx, cy, w, now):
+        self.cx, self.cy, self.w = cx, cy, w
+        self.seen = now
+        self.score = None     # semelhança com o dono, média das últimas leituras
+        self.reads = 0
+        self.label = "?"      # "dono", "estranho" ou "?" (ainda não sabe)
+
+
 class FaceTracker(threading.Thread):
-    def __init__(self, index):
+    def __init__(self, index, name=None):
         super().__init__(daemon=True)
         self.index = index
         self.lock = threading.Lock()
-        self.face = None          # (cx, cy, largura), tudo de 0 a 1
+        self.face = None          # seu rosto: (cx, cy, largura), tudo de 0 a 1
         self.last_seen = 0.0
+        self.stranger = None      # rosto de alguém que ele não conhece
+        self.stranger_seen = 0.0
         self.frame = None
-        self.box = None
+        self.people = []          # para o debug: (x, y, w, h, rótulo, semelhança) no quadro pequeno
         self.status = "abrindo camera"
         self.running = True
-        cascade = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        self.detector = cv2.CascadeClassifier(cascade)
+        self.tracks = []
+        self.last_rec = 0.0
+        # cadastro
+        self.enrolling = False
+        self.enroll_feats = []
+        self.enroll_note = None   # None, "sem_rosto" ou "varios"
+        self.last_enroll = 0.0
+        self.enrolled_at = 0.0
+        # detector e reconhecedor: YuNet + SFace se os modelos estiverem na pasta models/
+        self.yunet = self.sface = None
+        if YUNET_MODEL.exists():
+            self.yunet = cv2.FaceDetectorYN.create(str(YUNET_MODEL), "", (320, 240), 0.8, 0.3, 20)
+            if SFACE_MODEL.exists():
+                self.sface = cv2.FaceRecognizerSF.create(str(SFACE_MODEL), "")
+        else:
+            cascade = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+            self.haar = cv2.CascadeClassifier(cascade)
+        self.owner, self.name = None, name
+        if self.sface is not None and OWNER_FILE.exists():
+            data = np.load(OWNER_FILE)
+            self.owner = self.normalize(data["feats"])
+            self.name = name or str(data["name"]) or None
+
+    @property
+    def recognizing(self):
+        """Só separa você dos outros quando tem o reconhecedor e o seu rosto cadastrado."""
+        return self.sface is not None and self.owner is not None
+
+    @property
+    def enroll_progress(self):
+        return len(self.enroll_feats) / ENROLL_N
+
+    @staticmethod
+    def normalize(feats):
+        feats = np.asarray(feats, np.float32).reshape(-1, 128)
+        return feats / (np.linalg.norm(feats, axis=1, keepdims=True) + 1e-9)
+
+    def toggle_enroll(self):
+        """Tecla c: começa a decorar seu rosto, ou cancela se já estiver decorando."""
+        if self.sface is None:
+            print("Sem os modelos de reconhecimento. Rode: python baixar_modelos.py")
+            return False
+        with self.lock:
+            self.enrolling = not self.enrolling
+            self.enroll_feats = []
+            self.enroll_note = None
+        return self.enrolling
+
+    def feature(self, frame, row):
+        """Alinha o rosto (olhos na horizontal, 112x112) e tira os 128 números do SFace."""
+        crop = self.sface.alignCrop(frame, row)
+        return self.normalize(self.sface.feature(crop))[0]
+
+    def similarity(self, feat):
+        """Média das 3 amostras do cadastro mais parecidas: uma só poderia ser sorte."""
+        scores = np.sort(self.owner @ feat)
+        return float(scores[-3:].mean())
+
+    def detect(self, frame, small):
+        """Lista de rostos: (cx, cy, largura, caixa no quadro pequeno, linha do YuNet no quadro cheio)."""
+        sh, sw = small.shape[:2]
+        found = []
+        if self.yunet is not None:
+            self.yunet.setInputSize((sw, sh))
+            _, dets = self.yunet.detect(small)
+            scale = frame.shape[1] / sw
+            for d in (dets if dets is not None else []):
+                x, y, w, h = d[:4]
+                full = d.copy()
+                full[:14] *= scale    # caixa e os 5 pontos (olhos, nariz, boca) no quadro cheio
+                found.append(((x + w / 2) / sw, (y + h / 2) / sh, w / sw, (int(x), int(y), int(w), int(h)), full))
+        else:
+            gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
+            for x, y, w, h in self.haar.detectMultiScale(gray, 1.1, 4, minSize=(28, 28)):
+                found.append(((x + w / 2) / sw, (y + h / 2) / sh, w / sw, (int(x), int(y), int(w), int(h)), None))
+        return found
+
+    def follow(self, found, now):
+        """Liga cada rosto deste quadro ao rosto mais próximo do quadro anterior, para
+        não ter que reconhecer de novo a cada quadro."""
+        free = list(self.tracks)
+        matched = []
+        for f in sorted(found, key=lambda f: -f[2]):
+            cx, cy, w = f[:3]
+            best = min(free, key=lambda t: math.hypot(t.cx - cx, t.cy - cy), default=None)
+            if best is not None and math.hypot(best.cx - cx, best.cy - cy) < max(0.12, w * 0.8):
+                free.remove(best)
+                best.cx, best.cy, best.w, best.seen = cx, cy, w, now
+            else:
+                best = Track(cx, cy, w, now)
+                self.tracks.append(best)
+            matched.append((best, f))
+        self.tracks = [t for t in self.tracks if now - t.seen < TRACK_LOST_S]
+        return matched
+
+    def enroll_step(self, frame, matched, now):
+        if len(matched) != 1:
+            self.enroll_note = "varios" if matched else "sem_rosto"
+            return
+        self.enroll_note = None
+        track, f = matched[0]
+        if now - self.last_enroll < ENROLL_EVERY_S or f[2] < 0.1:
+            return
+        self.last_enroll = now
+        self.enroll_feats.append(self.feature(frame, f[4]))
+        if len(self.enroll_feats) >= ENROLL_N:
+            feats = np.array(self.enroll_feats, np.float32)
+            np.savez(OWNER_FILE, feats=feats, name=np.array(self.name or ""))
+            self.owner = self.normalize(feats)
+            self.enrolling = False
+            self.enroll_feats = []
+            self.enrolled_at = now
+            for t in self.tracks:
+                t.label, t.score, t.reads = "?", None, 0
+
+    def recognize(self, frame, matched):
+        for track, f in matched:
+            if track.label == "dono":     # já sabe que é você: a identidade vai junto com o rosto
+                continue
+            s = self.similarity(self.feature(frame, f[4]))
+            track.score = s if track.score is None else 0.5 * track.score + 0.5 * s
+            track.reads += 1
+            if track.score >= MATCH_TH:
+                track.label = "dono"
+            elif track.reads >= STRANGER_AFTER:
+                track.label = "estranho"
+
+    def process(self, frame, small, now):
+        matched = self.follow(self.detect(frame, small), now)
+        if self.enrolling:
+            self.enroll_step(frame, matched, now)
+        elif self.recognizing and now - self.last_rec >= REC_EVERY_S:
+            self.last_rec = now
+            self.recognize(frame, matched)
+        if not self.recognizing or self.enrolling:
+            for t, _ in matched:            # sem cadastro, qualquer pessoa conta como você
+                t.label = "pessoa"
+        mine = [(t, f) for t, f in matched if t.label in ("dono", "pessoa")]
+        others = [(t, f) for t, f in matched if t.label == "estranho"]
+        with self.lock:
+            self.frame = small
+            self.people = [(*f[3], t.label, t.score) for t, f in matched]
+            if mine:
+                t, _ = max(mine, key=lambda m: m[0].w)
+                self.face, self.last_seen = (t.cx, t.cy, t.w), now
+            if others:
+                t, _ = max(others, key=lambda m: m[0].w)
+                self.stranger, self.stranger_seen = (t.cx, t.cy, t.w), now
 
     def run(self):
         cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
@@ -253,18 +446,7 @@ class FaceTracker(threading.Thread):
                 continue
             self.status = "camera ok"
             small = cv2.resize(frame, (320, int(320 * frame.shape[0] / frame.shape[1])))
-            gray = cv2.equalizeHist(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY))
-            faces = self.detector.detectMultiScale(gray, 1.1, 4, minSize=(28, 28))
-            sh, sw = gray.shape
-            with self.lock:
-                self.frame = small
-                if len(faces):
-                    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-                    self.face = ((x + w / 2) / sw, (y + h / 2) / sh, w / sw)
-                    self.last_seen = time.time()
-                    self.box = (int(x), int(y), int(w), int(h))
-                else:
-                    self.box = None
+            self.process(frame, small, time.time())
         cap.release()
 
 
@@ -350,9 +532,18 @@ class Pet:
         self.sit_s = 0.0
         self.alert = None         # aviso ativo: None, "agua" ou "levantar"
         self.alert_since = 0.0
+        # reconhecimento facial
+        self.name = None          # seu nome, para o "Oi, <nome>!"
+        self.greet_until = 0.0
+        self.greet_text = None
+        self.enrolling = False
+        self.enroll_progress = 0.0
+        self.enroll_note = None
+        self.enrolled_at = 0.0
+        self.stranger_here = False
         # imagens fixas
         self.background = make_background()
-        self.balloons = {k: make_bubble(k) for k in BUBBLE_TEXT}
+        self.balloons = {}        # cache: texto -> balão pronto
         fw, fh = FACES["robo"]["size"]
         mask = np.zeros((fh, fw), np.uint8)
         rounded_rect(mask, 0, 0, fw - 1, fh - 1, VISOR_R, 255)
@@ -393,8 +584,37 @@ class Pet:
         self.sit_on = not self.sit_on
         self.sit_s = 0.0
 
+    def greet(self, now, text):
+        """Fica feliz e, no robô, mostra o balão com o cumprimento."""
+        self.happy_until = max(self.happy_until, now + GREET_S)
+        self.greet_until = now + GREET_S
+        self.greet_text = text
+
+    def hello(self):
+        return f"Oi, {self.name}!" if self.name else "Oi! Que bom te ver!"
+
+    def bubble(self, now):
+        """(texto, ícone) do balão de fala do robô agora, ou None."""
+        if self.mood == "cadastrando":
+            return BUBBLES["varios" if self.enroll_note == "varios" else "cadastro"]
+        if self.mood == "bravo" and self.alert:
+            return BUBBLES[self.alert]
+        if self.mood == "desconfiado":
+            return BUBBLES["quem"]
+        if self.greet_text and now < self.greet_until:
+            return self.greet_text, "coracao"
+        return None
+
     # ---- estado ----
-    def update(self, now, dt, face, last_seen, distance):
+    def update(self, now, dt, face, last_seen, distance, stranger=None, stranger_seen=0.0,
+               recognizing=False, enrolling=False, enroll_progress=0.0, enroll_note=None, enrolled_at=0.0):
+        """face/last_seen: você (sem cadastro, qualquer pessoa). stranger: alguém que ele não conhece."""
+        self.enrolling, self.enroll_progress, self.enroll_note = enrolling, enroll_progress, enroll_note
+        if enrolled_at > self.enrolled_at:          # acabou de decorar seu rosto
+            self.enrolled_at = enrolled_at
+            self.greet(now, f"Prazer, {self.name}!" if self.name else "Decorei você!")
+        self.stranger_here = stranger is not None and now - stranger_seen < LOST_GRACE_S
+
         # Carinho, com histerese para não ficar piscando entre feliz e normal
         was_petting = self.petting
         if distance is not None and distance < PET_ON_CM:
@@ -432,6 +652,8 @@ class Pet:
                 gone_for = now - self.left_at
                 if self.excused and gone_for >= STAND_S:
                     self.happy_until = max(self.happy_until, now + THANKS_S)  # obedeceu!
+                elif recognizing and gone_for >= GREET_AFTER_S:
+                    self.greet(now, self.hello())                            # reconheceu você!
                 else:
                     self.wake_until = now + WAKE_S
                 self.away = False
@@ -459,14 +681,23 @@ class Pet:
             else:
                 self.target = np.array([math.sin(now * 1.3) * 0.9, 0.15 * math.sin(now * 2.1)])
                 speed = 3.0
+        if not present and self.stranger_here:
+            # de olho no desconhecido
+            sx, sy, _ = stranger
+            self.target = np.clip([(0.5 - sx) * 2.6, (sy - 0.45) * 2.6], -1, 1)
+            speed = 5.0
         self.gaze += (self.target - self.gaze) * min(1.0, dt * speed)
 
-        if now < self.happy_until:
+        if enrolling:
+            self.mood = "cadastrando"
+        elif now < self.happy_until:
             self.mood = "feliz"
         elif now < self.wake_until:
             self.mood = "surpreso"
         elif self.alert and not self.away:
             self.mood = "bravo"
+        elif not present and self.stranger_here:
+            self.mood = "desconfiado"
         elif self.away and away_for > SLEEP_AFTER_S:
             self.mood = "dormindo"
         elif self.away and away_for > SAD_AFTER_S and not self.excused:
@@ -484,12 +715,14 @@ class Pet:
             self.face = "apertado" if squeezing else "sorrindo"   # > <  depois  ^ ^
         else:
             self.face = {"surpreso": "brilho", "dormindo": "dormindo", "procurando": "procurando",
-                         "curioso": "bolinhas", "bravo": "bravo", "triste": "triste"}.get(self.mood, "barras")
+                         "curioso": "bolinhas", "bravo": "bravo", "triste": "triste",
+                         "desconfiado": "desconfiado", "cadastrando": "cadastrando"}.get(self.mood, "barras")
 
-        goal = {"surpreso": 1.2, "curioso": 1.12}.get(self.mood, 1.0)
+        goal = {"surpreso": 1.2, "curioso": 1.12, "cadastrando": 1.12}.get(self.mood, 1.0)
         self.eye_scale += (goal - self.eye_scale) * min(1.0, dt * 10)
 
-        if now >= self.next_blink and self.mood in ("olhando", "curioso", "procurando", "bravo", "triste"):
+        if now >= self.next_blink and self.mood in ("olhando", "curioso", "procurando", "bravo", "triste",
+                                                    "desconfiado", "cadastrando"):
             self.blink_start = now
             self.next_blink = now + (0.25 if random.random() < 0.2 else random.uniform(2.5, 6))
 
@@ -569,12 +802,12 @@ class Pet:
         gx, gy = self.gaze
         f = self.face
         cx, cy = fw / 2 + shake, fh / 2 + bob
-        if f in ("barras", "bolinhas", "procurando", "bravo", "triste"):
+        if f in ("barras", "bolinhas", "procurando", "bravo", "triste", "desconfiado", "cadastrando"):
             ox, oy = cx + gx * gaze_x, cy + gy * gaze_y
         else:
             ox, oy = cx, cy
-        if f in ("bravo", "triste"):
-            oy -= 14   # sobra espaço para a boquinha
+        if f in ("bravo", "triste", "desconfiado", "cadastrando"):
+            oy -= 14   # sobra espaço para a boquinha (ou para a barrinha do cadastro)
         opn = self.openness(now)
         mx, my = cx + gx * gaze_x * 0.5, cy + MOUTH_Y
 
@@ -588,7 +821,11 @@ class Pet:
                     pill(sharp, ex, ey, 64, 12, EYE)
                 else:
                     pill(sharp, ex, ey, 44 * persp, h, EYE)
-            elif f == "bolinhas":
+            elif f == "desconfiado":
+                # olhos apertados de "hmm...", um mais fechado que o outro
+                h = (22 if side == -1 else 34) * opn
+                pill(sharp, ex, ey + 8, 84, max(10, h), EYE)
+            elif f in ("bolinhas", "cadastrando"):
                 r = 40 * self.eye_scale * persp
                 cv2.ellipse(sharp, pt(ex, ey), (int(r), max(4, int(r * opn))), 0, 0, 360, EYE, -1, AA)
             elif f == "procurando":
@@ -633,6 +870,19 @@ class Pet:
                     draw_stretch(sharp, cx, cy - 92, 22 * pulse, ANGRY)
         elif f == "triste":
             cv2.ellipse(sharp, pt(mx, my + 10), (20, 11), 0, 200, 340, SAD_EYE, 6, AA)
+        elif f == "desconfiado":
+            # boquinha reta de lado e reticências aparecendo uma a uma
+            pill(sharp, mx + 10, my, 34, 7, EYE)
+            for i in range(int(now * 2.5) % 4):
+                cv2.circle(sharp, pt(cx + edx + 22 + i * 16, cy - min(88, fh / 2 - 46)), 5, EYE, -1, AA)
+        elif f == "cadastrando":
+            # barrinha de progresso: uma bolinha acende a cada 2 amostras
+            n = ENROLL_N // 2
+            lit = int(self.enroll_progress * n + 1e-6)
+            x0 = cx - (n - 1) * 11
+            for i in range(n):
+                on = i < lit or (i == lit and int(now * 4) % 2 == 0)
+                cv2.circle(sharp, pt(x0 + i * 22, my), 6, EYE if on else (70, 40, 10), -1, AA)
 
         if f == "procurando" and int(now * 1.2) % 2 == 0:
             cv2.putText(sharp, "?", pt(ox + edx + 12, oy - 34), cv2.FONT_HERSHEY_SIMPLEX, 1.2, EYE, 4, AA)
@@ -698,15 +948,19 @@ class Pet:
                 draw_heart(overlay, x + math.sin(now * 3 + ph) * 10, y, s * k, FLOAT_HEART)
             cv2.addWeighted(overlay, 0.9, img, 0.1, 0, img)
 
-        if self.mood == "bravo" and self.alert:
-            balloon = self.balloons.get(self.alert)
+        speech = self.bubble(now)
+        if speech:
+            text, icon = speech
+            if text not in self.balloons:
+                self.balloons[text] = make_bubble(text, icon)
+            balloon = self.balloons[text]
             by = 14 + math.sin(now * 3) * 3
             if balloon is not None:
                 rgb, alpha = balloon
                 paste(img, rgb, alpha, W - alpha.shape[1] - 14, by)
-            else:
-                cv2.putText(img, BUBBLE_TEXT[self.alert].upper().replace("Á", "A"), pt(W - 330, by + 40),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (60, 60, 200), 2, AA)
+            else:   # sem Pillow: texto simples, sem acento
+                plain = text.upper().translate(str.maketrans("ÁÉÍÓÚÂÊÔÃÕÇ", "AEIOUAEOAOC"))
+                cv2.putText(img, plain, pt(W - 360, by + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (60, 60, 200), 2, AA)
         return img
 
 
@@ -723,13 +977,19 @@ def main():
     ap.add_argument("--sentado-min", type=float, default=50, help="minutos sentado até o lembrete (tecla s liga)")
     ap.add_argument("--cam", type=int, default=0, help="índice da webcam (padrão 0)")
     ap.add_argument("--port", help="porta da ESP, ex. COM3 (padrão: acha sozinho)")
+    ap.add_argument("--nome", help="seu nome, para ele te cumprimentar (fica salvo junto com o rosto)")
     args = ap.parse_args()
 
-    tracker = FaceTracker(args.cam)
+    tracker = FaceTracker(args.cam, args.nome)
+    if tracker.sface is None:
+        print("Reconhecimento facial desligado: faltam os modelos. Rode: python baixar_modelos.py")
+    elif not tracker.recognizing:
+        print("Nenhum rosto cadastrado: aperte c na janela para ele decorar o seu.")
     tracker.start()
     sensor = Sensor(args.port)
     sensor.start()
     pet = Pet(args.estilo, args.forma, args.agua_min, args.sentado_min)
+    pet.name = tracker.name
 
     win = "bichinho"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
@@ -744,12 +1004,16 @@ def main():
         prev = now
         with tracker.lock:
             face, last_seen = tracker.face, tracker.last_seen
-            frame, box = tracker.frame, tracker.box
+            stranger, stranger_seen = tracker.stranger, tracker.stranger_seen
+            frame, people = tracker.frame, list(tracker.people)
+            vision = dict(recognizing=tracker.recognizing, enrolling=tracker.enrolling,
+                          enroll_progress=tracker.enroll_progress, enroll_note=tracker.enroll_note,
+                          enrolled_at=tracker.enrolled_at)
         distance = sensor.distance if now - sensor.updated < SENSOR_STALE_S else None
         if now < fake_pet_until:
             distance = 5.0
 
-        pet.update(now, dt, face, last_seen, distance)
+        pet.update(now, dt, face, last_seen, distance, stranger, stranger_seen, **vision)
         img = pet.render(now)
 
         if debug:   # status, câmera e contorno do visor só aparecem com a tecla d
@@ -759,18 +1023,28 @@ def main():
             dist_txt = f"{distance:.0f} cm" if distance is not None else "--"
             water = f"{fmt(now - pet.last_water)} de {fmt(pet.water_limit)}" if pet.water_on else "desligado"
             sit = f"{fmt(pet.sit_s)} de {fmt(pet.sit_limit)}" if pet.sit_on else "desligado"
+            if tracker.sface is None:
+                rec = "reconhecimento: sem modelos"
+            elif tracker.enrolling:
+                rec = f"cadastrando {len(tracker.enroll_feats)}/{ENROLL_N}"
+            else:
+                rec = "reconhecimento: " + (f"ligado ({tracker.name or 'sem nome'})" if tracker.recognizing
+                                            else "sem rosto cadastrado (c)")
             lines = [f"{tracker.status} | sensor: {sensor.status} {dist_txt} | {pet.mood}",
-                     f"lembrete agua (t): {water} | lembrete sentado (s): {sit}",
-                     "q sai  v robo/visor  p carinho  b aviso agua  a bebi  l aviso levantar"]
+                     f"{rec} | agua (t): {water} | sentado (s): {sit}",
+                     "q sai  v robo/visor  c cadastra  p carinho  b agua  a bebi  l levantar"]
             for i, line in enumerate(reversed(lines)):
                 cv2.putText(img, line, (12, hgt - 12 - 18 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.42, STATUS, 1, AA)
             if frame is not None:
                 view = frame.copy()
-                if box:
-                    x, y, w, h = box
-                    cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
-                view = cv2.resize(cv2.flip(view, 1), (200, int(200 * view.shape[0] / view.shape[1])))
-                img[8:8 + view.shape[0], 8:208] = view
+                colors = {"dono": (0, 220, 0), "pessoa": (0, 220, 0), "estranho": (0, 0, 255), "?": (0, 220, 255)}
+                for x, y, w, h, label, score in people:
+                    cv2.rectangle(view, (x, y), (x + w, y + h), colors[label], 2)
+                    tag = label if score is None else f"{label} {score:.2f}"
+                    cv2.putText(view, tag, (x, max(10, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, colors[label], 1, AA)
+                # a miniatura não é espelhada, para o texto das caixas ficar legível
+                view = cv2.resize(view, (240, int(240 * view.shape[0] / view.shape[1])))
+                img[8:8 + view.shape[0], 8:248] = view
 
         cv2.imshow(win, img)
         key = cv2.waitKey(15) & 0xFF
@@ -783,6 +1057,8 @@ def main():
             fake_pet_until = now + 2.5
         if key == ord("d"):
             debug = not debug
+        if key == ord("c"):
+            tracker.toggle_enroll()
         if key == ord("a"):
             pet.drank(now)
         if key == ord("b"):
